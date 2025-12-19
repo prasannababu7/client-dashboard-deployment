@@ -1,0 +1,10 @@
+node_modules
+dist
+.git
+.gitignore
+Dockerfile
+npm-debug.log*
+yarn-error.log*
+.pnpm-store
+.vscode
+.env
