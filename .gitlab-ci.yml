@@ -1,0 +1,102 @@
+stages:
+  - build
+  - deploy
+
+variables:
+  AWS_REGION: "ap-south-1"
+  AWS_ACCOUNT_ID: "496488676775"
+  ECR_REPO: "client-dashboard-frontend-ecr"
+  EC2_INSTANCE_ID: "i-0ea86ca7ffa1654aa"
+  AWS_WEB_IDENTITY_TOKEN_FILE: "/tmp/aws_web_identity_token"
+  DOCKER_TLS_CERTDIR: ""
+
+build:
+  stage: build
+  image: docker:24
+  services:
+    - name: docker:24-dind
+      command: ["--mtu=1450"]
+  variables:
+    IMAGE_REPO: "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}"
+    DOCKER_HOST: "tcp://docker:2375"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_BRANCH'
+  before_script:
+    - apk add --no-cache python3 py3-pip curl jq
+    - pip3 install --no-cache-dir awscli
+    - echo "$CI_JOB_JWT_V2" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+    - export AWS_DEFAULT_REGION="$AWS_REGION"
+    - aws sts get-caller-identity
+    - |
+      aws ecr describe-repositories --repository-names "$ECR_REPO" --region "$AWS_REGION" \
+        || aws ecr create-repository --repository-name "$ECR_REPO" --region "$AWS_REGION"
+    - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+  script:
+    - set -eo pipefail
+    - docker build -t "$IMAGE_REPO:$CI_COMMIT_SHORT_SHA" .
+    - docker push "$IMAGE_REPO:$CI_COMMIT_SHORT_SHA"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        docker tag "$IMAGE_REPO:$CI_COMMIT_SHORT_SHA" "$IMAGE_REPO:latest"
+        docker push "$IMAGE_REPO:latest"
+      fi
+
+deploy:
+  stage: deploy
+  image: amazon/aws-cli:2.17.70
+  needs:
+    - job: build
+  variables:
+    IMAGE_REPO: "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "client-dashboard-frontend"'
+      when: manual
+      allow_failure: false
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_success
+    - when: never
+  before_script:
+    - echo "$CI_JOB_JWT_V2" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+    - export AWS_DEFAULT_REGION="$AWS_REGION"
+    - aws sts get-caller-identity
+  script:
+    - set -eo pipefail
+    - IMAGE_URI="$IMAGE_REPO:$CI_COMMIT_SHORT_SHA"
+    - |
+      cat > ssm-command.json <<EOF
+      {
+        "Comment": "Deploy client-dashboard frontend",
+        "DocumentName": "AWS-RunShellScript",
+        "InstanceIds": ["$EC2_INSTANCE_ID"],
+        "Parameters": {
+          "commands": [
+            "set -euo pipefail",
+            "if ! command -v apt-get >/dev/null 2>&1; then echo 'apt-get not found; ensure package manager exists' >&2; exit 1; fi",
+            "sudo apt-get update -y",
+            "if ! command -v aws >/dev/null 2>&1; then sudo apt-get install -y awscli; fi",
+            "if ! command -v docker >/dev/null 2>&1; then sudo apt-get install -y docker.io; fi",
+            "sudo systemctl enable docker || true",
+            "sudo systemctl start docker || true",
+            "aws ecr get-login-password --region $AWS_REGION | sudo docker login --username AWS --password-stdin ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com",
+            "sudo docker pull ${IMAGE_URI}",
+            "if sudo docker ps -a --format '{{.Names}}' | grep -q '^c-d-f_container$'; then sudo docker rm -f c-d-f_container; fi",
+            "sudo docker run -d --restart unless-stopped --name c-d-f_container -p 8080:80 ${IMAGE_URI}",
+            "sudo docker ps",
+            "sudo docker logs --tail 50 c-d-f_container || true"
+          ]
+        }
+      }
+      EOF
+    - COMMAND_ID=$(aws ssm send-command --region "$AWS_REGION" --cli-input-json file://ssm-command.json --query 'Command.CommandId' --output text)
+    - aws ssm wait command-executed --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" --region "$AWS_REGION"
+    - STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" --region "$AWS_REGION" --query 'Status' --output text)
+    - |
+      if [ "$STATUS" != "Success" ]; then
+        echo "Deployment failed with status: $STATUS"
+        aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" --region "$AWS_REGION" --query '{Status:Status,StandardOutputContent:StandardOutputContent,StandardErrorContent:StandardErrorContent}' --output text
+        exit 1
+      fi
+    - aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" --region "$AWS_REGION" --query '{StandardOutputContent:StandardOutputContent}' --output text
